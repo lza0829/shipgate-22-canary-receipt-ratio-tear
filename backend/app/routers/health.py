@@ -3,7 +3,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.db import db, rows_to_list
 from app.services.common import audit, now_str, traffic_hint
-from app.services import canary_surface
+from app.services import canary_evidence
 
 router = APIRouter(tags=["健康"])
 
@@ -35,6 +35,18 @@ def list_instances():
         return rows
 
 
+@router.get("/实例/对齐")
+def instance_alignment():
+    """实例旁读与三件证据的对齐结论，与计数格同一份重放。"""
+    with db() as conn:
+        alignment = canary_evidence.ledger_alignment(conn)
+        return {
+            "已对齐": alignment["已对齐"],
+            "物化缺口": alignment["物化缺口"],
+            "计数格": alignment["计数格"],
+        }
+
+
 @router.post("/实例/{instance_id}/健康")
 def set_health(instance_id: int, body: HealthIn):
     if body.健康 not in ("探针绿", "探针红"):
@@ -49,13 +61,4 @@ def set_health(instance_id: int, body: HealthIn):
         )
         audit(conn, "探针", instance_id, body.健康, "")
         return {"编号": instance_id, "健康": body.健康}
-
-def _health_panel_canary22(conn=None):
-    if conn is None:
-        return {"panel": "canary22"}
-    try:
-        last = canary_surface.get_json(conn, "surface_last", {}) or {}
-        return {"panel": "canary22", "release_id": last.get("release_id"), "ok": bool(last.get("ok"))}
-    except Exception:
-        return {"panel": "canary22"}
 

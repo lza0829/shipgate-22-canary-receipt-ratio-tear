@@ -46,7 +46,7 @@ def test_change_ratio_then_promote(client):
     assert all(x["金丝雀比例"] == 30 and x["流量暗示"] == "金丝雀 30%" for x in inst)
 
     # 审计有改比例记录
-    audits = client.get("/api/审计").json()
+    audits = client.get("/api/审计").json()["行"]
     assert any(a["类别"] == "金丝雀" and "30%" in a["备注"] and "10%" in a["备注"] for a in audits)
 
 
@@ -161,8 +161,10 @@ def test_concurrent_two_ratio_writes_single_winner(client):
     ).fetchone())["canary_ratio"]
     # 后提交者覆盖，字段只有一个值；两条审计都在，历史可追溯
     assert final in (20, 80)
+    # 基线审计（申请/入闸时落）之外，两笔并发改值各留一条，历史可追溯
     notes = raw_sql(lambda c: c.execute(
-        "SELECT note FROM audit_events WHERE ref_id=? AND kind='金丝雀'", (rid,)
+        "SELECT note FROM audit_events WHERE ref_id=? AND kind='金丝雀' AND action='修改金丝雀比例'",
+        (rid,),
     ).fetchall())
     assert len(notes) == 2
 
@@ -193,7 +195,7 @@ def test_dirty_ratio_detected_and_repairable(client):
     assert rec2["金丝雀对账汇总"]["脏比例"] == 0
 
     # 纠偏本身进审计
-    audits = client.get("/api/审计").json()
+    audits = client.get("/api/审计").json()["行"]
     assert any(a["动作"] == "脏比例纠偏" and "真源未改" in a["备注"] for a in audits)
 
 

@@ -4,7 +4,9 @@ from pydantic import BaseModel, Field
 from app.db import db, rows_to_list, row_to_dict
 from app.services.common import (
     RATIO_AUDIT_KIND,
+    RATIO_BASELINE_ACTION,
     RATIO_FROZEN_STATUSES,
+    RATIO_EDIT_ACTION,
     RELEASE_SELECT,
     assert_app_enabled,
     audit,
@@ -12,9 +14,10 @@ from app.services.common import (
     get_setting,
     next_serial,
     now_str,
+    upsert_instance,
     validate_ratio,
 )
-from app.services import canary_surface
+from app.services import canary_evidence
 
 router = APIRouter(tags=["发版单"])
 
@@ -38,13 +41,15 @@ class RatioIn(BaseModel):
 @router.get("/发版单")
 def list_releases():
     with db() as conn:
-        return rows_to_list(conn.execute(RELEASE_SELECT + " ORDER BY r.id DESC").fetchall())
+        rows = rows_to_list(conn.execute(RELEASE_SELECT + " ORDER BY r.id DESC").fetchall())
+        return canary_evidence.attach_many(conn, rows)
 
 
 @router.get("/发版单/{release_id}")
 def one_release(release_id: int):
     with db() as conn:
-        return row_to_dict(get_release(conn, release_id))
+        # 详情比例列与各面同读一份证据，不另立口径
+        return canary_evidence.attach(conn, row_to_dict(get_release(conn, release_id)))
 
 
 @router.post("/发版单")
@@ -67,8 +72,10 @@ def create_release(body: ReleaseIn):
             (serial, body.应用编号, body.目标版本, body.制品摘要, ratio, body.备注, now),
         )
         rid = cur.lastrowid
+        # 申请即落基线审计：之后每次改比例的旧值都有出处，比例链从第一天可核
+        audit(conn, RATIO_AUDIT_KIND, rid, RATIO_BASELINE_ACTION, f"0% -> {ratio}%")
         audit(conn, "发版单", rid, "申请发版", serial)
-        return row_to_dict(get_release(conn, rid))
+        return canary_evidence.attach(conn, row_to_dict(get_release(conn, rid)))
 
 
 @router.post("/发版单/{release_id}/入闸")
@@ -102,9 +109,13 @@ def admit(release_id: int):
             """,
             (now, test["id"], release_id),
         )
+        # 入闸即挂接实例行：证据链的「挂接行」从入闸起可核，环境旁读有对端
+        upsert_instance(conn, r["app_id"], test["id"], r["target_version"], "探针绿", release_id)
         audit(conn, "发版单", release_id, "入闸", r["serial"])
-        _out = row_to_dict(get_release(conn, release_id))
-        return canary_surface.after_action(conn, _out)
+        # 回执由证据给出：入闸不改比例，物化列/事件/计数格该怎样就怎样
+        payload = canary_evidence.attach(conn, row_to_dict(get_release(conn, release_id)))
+        payload["回执"] = canary_evidence.action_receipt(conn, payload, "入闸")
+        return payload
 
 
 @router.post("/发版单/{release_id}/流水线")
@@ -120,7 +131,10 @@ def set_pipeline(release_id: int, body: PipelineIn):
             (body.流水线, release_id),
         )
         audit(conn, "发版单", release_id, "流水线回执", body.流水线)
-        return row_to_dict(get_release(conn, release_id))
+        # 流水线回执独立可见，但成功与否仍按三件证据判定
+        payload = canary_evidence.attach(conn, row_to_dict(get_release(conn, release_id)))
+        payload["回执"] = canary_evidence.action_receipt(conn, payload, "流水线")
+        return payload
 
 
 @router.post("/发版单/{release_id}/金丝雀比例")
@@ -139,7 +153,11 @@ def set_canary_ratio(release_id: int, body: RatioIn):
             raise HTTPException(400, f"{r['status']}发版单比例已冻结，禁止修改")
         old = r["canary_ratio"]
         if old == body.金丝雀比例:
-            return row_to_dict(get_release(conn, release_id))
+            payload = canary_evidence.attach(conn, row_to_dict(get_release(conn, release_id)))
+            payload["回执"] = canary_evidence.action_receipt(
+                conn, payload, "改比例", requested=body.金丝雀比例, old=old
+            )
+            return payload
         # 字段更新与审计记录同一事务提交：半截失败整体回滚，不留脏比例
         conn.execute(
             "UPDATE releases SET canary_ratio=? WHERE id=?",
@@ -149,7 +167,12 @@ def set_canary_ratio(release_id: int, body: RatioIn):
             conn,
             RATIO_AUDIT_KIND,
             release_id,
-            "修改金丝雀比例",
+            RATIO_EDIT_ACTION,
             f"{old}% -> {body.金丝雀比例}%",
         )
-        return row_to_dict(get_release(conn, release_id))
+        payload = canary_evidence.attach(conn, row_to_dict(get_release(conn, release_id)))
+        # 回执不写死成功：物化列没落到请求值就挂「物化未动」缺口
+        payload["回执"] = canary_evidence.action_receipt(
+            conn, payload, "改比例", requested=body.金丝雀比例, old=old
+        )
+        return payload

@@ -7,6 +7,10 @@ from fastapi import HTTPException
 RATIO_EDITABLE_STATUSES = ("待入闸", "已入闸", "晋升中")
 RATIO_FROZEN_STATUSES = ("已放行", "回滚中", "已回滚", "已关闭")
 RATIO_AUDIT_KIND = "金丝雀"
+# 改比例审计的三个动作：放行前基线、唯一写口改值、对账半截收束（显式重锚）
+RATIO_BASELINE_ACTION = "初始金丝雀比例"
+RATIO_EDIT_ACTION = "修改金丝雀比例"
+RATIO_MEND_ACTION = "半截比例收束"
 
 
 def now_str() -> str:
@@ -168,34 +172,3 @@ def assert_app_enabled(conn, app_id: int):
     if row["status"] != "启用":
         raise HTTPException(400, "应用已停用，禁止入闸")
     return row
-
-def _surface_tag_canary22() -> str:
-    return "canary22"
-
-
-def surface_merge_counts(base: dict, overlay: dict) -> dict:
-    out = dict(base or {})
-    for k, v in (overlay or {}).items():
-        if isinstance(v, (int, float)):
-            out[k] = v
-    return out
-
-def _surface_merge_canary22(left: dict | None, right: dict | None) -> dict:
-    out = dict(left or {})
-    for k, v in (right or {}).items():
-        if isinstance(v, (int, float)):
-            out[k] = max(int(out.get(k) or 0), int(v))
-        elif k not in out:
-            out[k] = v
-    out.setdefault("panel", "canary22")
-    return out
-
-
-def surface_project_canary22(rows: list | None) -> list:
-    items = list(rows or [])
-    for row in items:
-        if isinstance(row, dict):
-            row.setdefault("projected", True)
-            row.setdefault("panel", "canary22")
-    return items
-

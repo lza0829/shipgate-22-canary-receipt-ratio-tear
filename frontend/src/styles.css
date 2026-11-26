@@ -256,6 +256,23 @@ tr.row-待下次快照 td { background: #fbf5e8; }
 .tag-脏比例 { border-bottom-color: var(--danger); }
 .tag-未放行 { border-bottom-color: var(--steel); }
 
+.banner {
+  margin: 0.4rem 0 0.9rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--steel);
+  background: #fff;
+  font-size: 0.9rem;
+}
+.banner-ok { border-left-color: var(--ok); }
+.banner-gap { border-left-color: var(--danger); background: #fbeeec; }
+
+.cell-ok { border-bottom-color: var(--ok); }
+.cell-gap { border-bottom-color: var(--danger); background: #fbeeec; }
+.gaps-cell { font-size: 0.8rem; color: var(--danger); max-width: 22rem; }
+.gaps { margin: 0.4rem 0 1rem; }
+.gaps .err { margin: 0.25rem 0; }
+
 .table-wrap { overflow: auto; }
 table {
   width: 100%;

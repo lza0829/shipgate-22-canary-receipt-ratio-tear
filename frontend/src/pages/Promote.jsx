@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api'
 
-const surface_panel = true
 export default function Promote() {
   const [rows, setRows] = useState([])
   const [rid, setRid] = useState('')
@@ -17,8 +16,13 @@ export default function Promote() {
   const go = async () => {
     setErr('')
     try {
-      // 放行当下：后端把真源比例快照进晋升事件，与状态推进同一写事务
-      await api(`/发版单/${rid}/晋升`, { method: 'POST', body: JSON.stringify({ 目标环境: env }) })
+      // 放行当下：后端把真源比例快照进晋升事件，与状态推进同一写事务；
+      // 回执按三件证据判定，事件快照/审计锚拧花时挂物化缺口
+      const res = await api(`/发版单/${rid}/晋升`, { method: 'POST', body: JSON.stringify({ 目标环境: env }) })
+      const rc = res.回执 || {}
+      if (rc.成功 === false) {
+        setErr(`放行回执未绿：${(rc.物化缺口 || []).join('、')} —— ${(rc.缺口说明 || []).join('；')}`)
+      }
       load()
     } catch (e) { setErr(e.message) }
   }
@@ -47,6 +51,7 @@ export default function Promote() {
         <p className="muted">
           本次放行将把发版单当前真源比例 <strong>{picked.金丝雀比例}%</strong> 快照写入晋升事件附件；
           要改比例请先到「发版单」页（唯一写口），放行后比例冻结。
+          放行是否成功只看物化比例列、放行事件附件与金丝雀计数格加审计重放是否可核。
         </p>
       )}
       <div className="table-wrap">

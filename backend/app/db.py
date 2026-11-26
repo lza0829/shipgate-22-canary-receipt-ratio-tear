@@ -143,13 +143,9 @@ def init_db() -> None:
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(promote_events)").fetchall()]
         if "canary_ratio" not in cols:
             conn.execute("ALTER TABLE promote_events ADD COLUMN canary_ratio INTEGER")
-        conn.execute(
-            """
-            UPDATE promote_events SET canary_ratio = (
-              SELECT r.canary_ratio FROM releases r WHERE r.id = promote_events.release_id
-            ) WHERE canary_ratio IS NULL
-            """
-        )
+        # 旧库缺附件比例的历史事件保持 NULL：不拿当前真源回填，
+        # 否则会给从无快照的事件伪造出「一致」的证据。
+        
     finally:
         conn.close()
 

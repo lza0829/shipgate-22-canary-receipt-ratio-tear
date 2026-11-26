@@ -2,8 +2,14 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.db import db, rows_to_list
-from app.services.common import RATIO_AUDIT_KIND, audit, now_str, traffic_hint
-from app.services import canary_surface_ledger
+from app.services.common import (
+    RATIO_AUDIT_KIND,
+    RATIO_MEND_ACTION,
+    audit,
+    now_str,
+)
+from app.services import canary_evidence
+from app.services.canary_evidence import post_event_ratio_support, ratio_chain
 
 router = APIRouter(tags=["对账"])
 
@@ -22,79 +28,34 @@ class RepairIn(BaseModel):
 
 
 def _ratio_audit_after_event(conn, release_id: int, event_id: int) -> list[dict]:
-    """最新放行事件之后发生的改比例审计。
-
-    时间戳只到秒、同秒多笔会丢比较，故按同库单调的自增 id 定序：
-    该放行事件的晋升审计行 id 作为分界，之后的改比例审计才能解释
-    '回放值 != 真源值'；事件之前的审计已被事件快照吸收，拿来当证据
-    会把脏写误判成合法差额。
-    """
-    boundary = conn.execute(
-        "SELECT MAX(id) AS bid FROM audit_events WHERE kind='晋升' AND ref_id=? AND note LIKE ?",
-        (release_id, f"事件{event_id}%"),
-    ).fetchone()["bid"]
-    if boundary is None:  # 旧数据没有事件锚点时退化为不采信，按脏比例处理更安全
-        return []
-    return conn.execute(
-        """
-        SELECT note FROM audit_events
-        WHERE kind=? AND ref_id=? AND action='修改金丝雀比例' AND id > ?
-        ORDER BY id
-        """,
-        (RATIO_AUDIT_KIND, release_id, boundary),
-    ).fetchall()
+    """最新放行事件之后、由唯一写口落下的改比例审计（供纠偏判定）。"""
+    return post_event_ratio_support(conn, release_id, event_id)
 
 
-def _canary_replay(conn) -> list[dict]:
-    releases = conn.execute(
-        """
-        SELECT r.id, r.serial, a.name AS app_name, r.status,
-               r.canary_ratio AS materialized,
-               (SELECT e.code FROM environments e WHERE e.id = r.current_env_id) AS env_code
-        FROM releases r JOIN apps a ON a.id = r.app_id
-        ORDER BY r.id
-        """
-    ).fetchall()
-    result = []
-    for r in releases:
-        latest_event = conn.execute(
-            """
-            SELECT id, canary_ratio, created_at FROM promote_events
-            WHERE release_id=? ORDER BY id DESC LIMIT 1
-            """,
-            (r["id"],),
-        ).fetchone()
-        replayed = latest_event["canary_ratio"] if latest_event else None
-        materialized = r["materialized"]
-        diff = None if replayed is None else materialized - replayed
-        if latest_event is None:
-            state = "未放行"
-        elif diff == 0:
-            state = "一致"
-        else:
-            # 差额是否合法：最新放行事件之后必须有改比例审计，
-            # 且审计链的终点就是当前真源值。否则是无来源的脏比例。
-            later_audits = _ratio_audit_after_event(conn, r["id"], latest_event["id"])
-            legit = bool(later_audits) and any(
-                a["note"].endswith(f"-> {materialized}%") for a in later_audits
-            )
-            state = "待下次快照" if legit else "脏比例"
-        result.append(
+def _replay_from(evidence_rows: list[dict]) -> list[dict]:
+    out = []
+    for ev in evidence_rows:
+        out.append(
             {
-                "编号": r["id"],
-                "发版单号": r["serial"],
-                "应用": r["app_name"],
-                "状态": r["status"],
-                "当前环境": r["env_code"],
-                "真源比例": materialized,
-                "回放比例": replayed,
-                "差额": diff,
-                "对账结论": state,
-                "流量暗示": traffic_hint(materialized),
-                "最新事件编号": latest_event["id"] if latest_event else None,
+                "编号": ev["编号"],
+                "发版单号": ev["发版单号"],
+                "应用": ev["应用"],
+                "状态": ev["状态"],
+                "当前环境": ev["当前环境"],
+                "真源比例": ev["真源比例"],
+                "回放比例": ev["事件比例"],
+                "差额": ev["差额"],
+                "对账结论": ev["对账结论"],
+                "流量暗示": ev["流量暗示"],
+                "最新事件编号": ev["事件编号"],
+                "审计锚": ev["审计锚"],
+                "审计链末位": ev["审计链末位"],
+                "缺口": ev["缺口"],
+                "缺口说明": ev["缺口说明"],
+                "可核": ev["可核"],
             }
         )
-    return result
+    return out
 
 
 @router.get("/对账")
@@ -132,13 +93,45 @@ def reconcile():
             ).fetchall()
         )
         promote_count = conn.execute("SELECT COUNT(*) AS c FROM promote_events").fetchone()["c"]
-        canary_rows = _canary_replay(conn)
+        # 一次重放即定稿：对账行、计数格、缺口全部从同一份证据派生，
+        # 保证「事件重放与对账差额须同刷」不会因二次重放分叉
+        evidence_rows = canary_evidence.all_evidence(conn)
+        canary_rows = _replay_from(evidence_rows)
         canary_summary = {
             "一致": sum(1 for x in canary_rows if x["对账结论"] == "一致"),
             "待下次快照": sum(1 for x in canary_rows if x["对账结论"] == "待下次快照"),
             "脏比例": sum(1 for x in canary_rows if x["对账结论"] == "脏比例"),
             "未放行": sum(1 for x in canary_rows if x["对账结论"] == "未放行"),
         }
+        # 缺口未清时对账不得自称已对齐：结论完全由证据行汇总给出
+        cells = canary_evidence.count_cells(evidence_rows)
+        gaps = [
+            {
+                "编号": x["编号"],
+                "发版单号": x["发版单号"],
+                "状态": x["状态"],
+                "缺口": x["缺口"],
+                "缺口说明": x["缺口说明"],
+            }
+            for x in canary_rows
+            if not x["可核"]
+        ]
+        event_gaps = [
+            {
+                "编号": e["编号"],
+                "发版单编号": e["发版单编号"],
+                "发版单号": e["发版单号"],
+                "缺口": e["缺口"],
+                "缺口说明": e["缺口说明"],
+            }
+            for e in canary_evidence.all_events(conn)
+            if not e["可核"]
+        ]
+        aligned = (
+            not gaps
+            and not event_gaps
+            and canary_evidence.counts_aligned(cells)
+        )
         return {
             "发版统计": release_stats,
             "晋升事件数": promote_count,
@@ -146,6 +139,12 @@ def reconcile():
             "比例真源": "releases.canary_ratio（物化字段）",
             "金丝雀对账": canary_rows,
             "金丝雀对账汇总": canary_summary,
+            "金丝雀计数格": cells,
+            "计数格对齐": canary_evidence.counts_aligned(cells),
+            "物化缺口": gaps,
+            "放行事件缺口": event_gaps,
+            "已对齐": aligned,
+            "对账结论": "已对齐" if aligned else "存在物化缺口，未对齐",
         }
 
 
@@ -171,7 +170,7 @@ def repair_canary(body: RepairIn):
             raise HTTPException(400, "事件附件与真源一致，无需纠偏")
         later_audits = _ratio_audit_after_event(conn, body.发版单编号, latest_event["id"])
         legit = bool(later_audits) and any(
-            a["note"].endswith(f"-> {r['canary_ratio']}%") for a in later_audits
+            a["新"] == r["canary_ratio"] for a in later_audits
         )
         if legit:
             raise HTTPException(400, "差额有事件后的改比例审计支撑，属待下次快照，禁止纠偏")
@@ -181,16 +180,50 @@ def repair_canary(body: RepairIn):
         )
         audit(
             conn,
-            "金丝雀",
+            RATIO_AUDIT_KIND,
             body.发版单编号,
             "脏比例纠偏",
             f"事件{latest_event['id']}附件 {latest_event['canary_ratio']}% -> {r['canary_ratio']}%（真源未改）",
         )
         return {"编号": body.发版单编号, "纠偏后比例": r["canary_ratio"], "时间": now_str()}
 
-def _surface_reconcile_canary22() -> dict:
-    return {"tag": "canary22", "ready": True}
 
-def _ledger_touch():
-    return "canary_surface_ledger"
+class MendIn(BaseModel):
+    发版单编号: int
+
+
+@router.post("/对账/半截比例收束")
+def mend_ratio_chain(body: MendIn):
+    """半截比例编辑收束：审计链与物化列接不上时，补一笔显式重锚审计。
+
+    只补审计、不改物化列（真源永远是库里的那一列）。收束后链从物化列
+    当时值续起，缺口即清；收束本身也进审计，供重放核对。
+    """
+    with db() as conn:
+        r = conn.execute(
+            "SELECT id, canary_ratio, status FROM releases WHERE id=?", (body.发版单编号,)
+        ).fetchone()
+        if not r:
+            raise HTTPException(404, "发版单不存在")
+        chain = ratio_chain(conn, body.发版单编号, r["canary_ratio"])
+        if chain["ok"]:
+            raise HTTPException(400, "比例审计链与物化列一致，无需收束")
+        expected = chain["末位"]
+        base = expected if expected is not None else r["canary_ratio"]
+        audit(
+            conn,
+            RATIO_AUDIT_KIND,
+            body.发版单编号,
+            RATIO_MEND_ACTION,
+            f"{base}% -> {r['canary_ratio']}%（重锚真源，未改物化列）｜断点：{chain['断点']}",
+        )
+        after = ratio_chain(conn, body.发版单编号, r["canary_ratio"])
+        return {
+            "编号": body.发版单编号,
+            "收束后末位": after["末位"],
+            "物化比例": r["canary_ratio"],
+            "审计链可核": after["ok"],
+            "断点": chain["断点"],
+            "时间": now_str(),
+        }
 

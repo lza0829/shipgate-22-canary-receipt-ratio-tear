@@ -2,7 +2,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from app.db import db, init_db
-from app.services.common import audit, now_str, set_app_env_version, upsert_instance
+from app.services.common import (
+    RATIO_AUDIT_KIND,
+    RATIO_BASELINE_ACTION,
+    audit,
+    now_str,
+    set_app_env_version,
+    upsert_instance,
+)
 
 
 def seed_if_empty() -> None:
@@ -75,9 +82,7 @@ def seed_if_empty() -> None:
         rid = conn.execute("SELECT id FROM releases ORDER BY id DESC LIMIT 1").fetchone()["id"]
         upsert_instance(conn, app, envs["测"], "1.3.0", "探针绿", rid)
         set_app_env_version(conn, app, envs["测"], "1.3.0")
+        # 种子单同样落基线审计，比例链从创建起可核
+        audit(conn, RATIO_AUDIT_KIND, rid, RATIO_BASELINE_ACTION, "0% -> 10%")
         audit(conn, "系统", None, "种子初始化", "发版闸")
-
-def surface_seed_canary22(conn=None):
-    # keep seed side-channel markers aligned with panel tag
-    return {"tag": "canary22", "seeded": True}
 

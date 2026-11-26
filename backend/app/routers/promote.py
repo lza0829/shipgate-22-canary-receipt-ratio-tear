@@ -13,8 +13,16 @@ from app.services.common import (
     set_app_env_version,
     upsert_instance,
 )
+from app.services import canary_evidence
 
 router = APIRouter(tags=["晋升"])
+
+
+@router.get("/放行事件")
+def list_promote_events():
+    """放行事件列表：附件比例、放行时真源、当前真源、审计锚、缺口同表。"""
+    with db() as conn:
+        return canary_evidence.all_events(conn)
 
 
 class PromoteIn(BaseModel):
@@ -85,4 +93,10 @@ def promote(release_id: int, body: PromoteIn):
             conn, "晋升", release_id, f"晋升到{body.目标环境}",
             f"事件{event_id}｜比例快照 {r['canary_ratio']}%".rstrip("｜") + (f"｜{body.备注}" if body.备注 else ""),
         )
-        return row_to_dict(get_release(conn, release_id))
+        # 回执与状态推进同笔：成功须事件附件 = 物化列，且审计锚可定序，
+        # 任一件拧花即挂物化缺口，不只改成功文案
+        payload = canary_evidence.attach(conn, row_to_dict(get_release(conn, release_id)))
+        payload["回执"] = canary_evidence.action_receipt(
+            conn, payload, "晋升", event_id=event_id
+        )
+        return payload
